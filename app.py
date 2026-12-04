@@ -10,6 +10,7 @@ from urllib.parse import parse_qs
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
 MAX_DICE = 20
+MAX_REROLLS = 10
 CRIT_EFFECTS = {
     "none": "N/A",
     "extra_dice": "Roll 2 additional dice",
@@ -43,33 +44,58 @@ def binomial_tail_probabilities(
     ]
 
 
-def disarm_damage_probabilities(
-    dice: int, success_floor: int = 4
-) -> list[tuple[int, float]]:
-    success_faces = 11 - success_floor
-    return binomial_tail_probabilities(
-        dice,
-        success_outcomes=success_faces**2,
-        total_outcomes=100,
-    )
-
-
-def crit_probabilities(dice: int) -> list[tuple[int, float]]:
-    return binomial_tail_probabilities(dice, success_outcomes=2, total_outcomes=10)
-
-
-def damage_probabilities(
-    dice: int, crit_effect: str = "none", success_floor: int = 4
-) -> list[tuple[int, float]]:
-    if crit_effect not in CRIT_EFFECTS:
-        raise ValueError(f"Unknown crit effect: {crit_effect}")
+def die_outcome_counts(
+    success_floor: int, rerolls: int
+) -> tuple[int, int, int, int]:
     if not 1 <= success_floor <= 10:
         raise ValueError("The 'hits on' must be between 1 and 10.")
+    if not 0 <= rerolls <= MAX_REROLLS:
+        raise ValueError(f"Rerolls must be between 0 and {MAX_REROLLS}.")
 
     success_faces = 11 - success_floor
     failure_faces = 10 - success_faces
     crit_faces = 11 - max(9, success_floor)
     regular_success_faces = success_faces - crit_faces
+    attempts = rerolls + 1
+    denominator = 10**attempts
+
+    def outcomes_for(faces: int) -> int:
+        return sum(
+            failure_faces**misses
+            * faces
+            * 10 ** (rerolls - misses)
+            for misses in range(attempts)
+        )
+
+    return (
+        failure_faces**attempts,
+        outcomes_for(regular_success_faces),
+        outcomes_for(crit_faces),
+        denominator,
+    )
+
+
+def crit_probabilities(
+    dice: int, rerolls: int = 0, success_floor: int = 4
+) -> list[tuple[int, float]]:
+    _, _, crit_outcomes, total_outcomes = die_outcome_counts(success_floor, rerolls)
+    return binomial_tail_probabilities(
+        dice, success_outcomes=crit_outcomes, total_outcomes=total_outcomes
+    )
+
+
+def damage_probabilities(
+    dice: int,
+    crit_effect: str = "none",
+    success_floor: int = 4,
+    rerolls: int = 0,
+) -> list[tuple[int, float]]:
+    if crit_effect not in CRIT_EFFECTS:
+        raise ValueError(f"Unknown crit effect: {crit_effect}")
+    failure_outcomes, regular_success_outcomes, crit_outcomes, total_outcomes = (
+        die_outcome_counts(success_floor, rerolls)
+    )
+    success_outcomes = regular_success_outcomes + crit_outcomes
 
     if crit_effect == "damage_per_crit":
         states: list[dict[int, int]] = [dict() for _ in range(5)]
@@ -78,22 +104,22 @@ def damage_probabilities(
             next_states: list[dict[int, int]] = [dict() for _ in range(5)]
             for crits, damage_counts in enumerate(states):
                 for damage, outcomes in damage_counts.items():
-                    if failure_faces:
+                    if failure_outcomes:
                         next_states[crits][damage] = (
                             next_states[crits].get(damage, 0)
-                            + outcomes * failure_faces
+                            + outcomes * failure_outcomes
                         )
-                    if regular_success_faces:
+                    if regular_success_outcomes:
                         next_states[crits][damage + 1] = (
                             next_states[crits].get(damage + 1, 0)
-                            + outcomes * regular_success_faces
+                            + outcomes * regular_success_outcomes
                         )
-                    if crit_faces:
+                    if crit_outcomes:
                         next_crits = min(crits + 1, 4)
                         crit_damage = damage + 1 + (crits < 4)
                         next_states[next_crits][crit_damage] = (
                             next_states[next_crits].get(crit_damage, 0)
-                            + outcomes * crit_faces
+                            + outcomes * crit_outcomes
                         )
             states = next_states
 
@@ -101,15 +127,15 @@ def damage_probabilities(
         for state in states:
             for damage, outcomes in state.items():
                 damage_counts[damage] = damage_counts.get(damage, 0) + outcomes
-        denominator = 10**dice
+        denominator = total_outcomes**dice
     elif crit_effect == "none":
         damage_counts = {
             hits: comb(dice, hits)
-            * success_faces**hits
-            * failure_faces ** (dice - hits)
+            * success_outcomes**hits
+            * failure_outcomes ** (dice - hits)
             for hits in range(1, dice + 1)
         }
-        denominator = 10**dice
+        denominator = total_outcomes**dice
     else:
         bonus_dice = crit_effect == "extra_dice"
         bonus_damage = {
@@ -122,13 +148,13 @@ def damage_probabilities(
         for hits in range(dice + 1):
             all_hit_outcomes = (
                 comb(dice, hits)
-                * success_faces**hits
-                * failure_faces ** (dice - hits)
+                * success_outcomes**hits
+                * failure_outcomes ** (dice - hits)
             )
             no_crit_outcomes = (
                 comb(dice, hits)
-                * regular_success_faces**hits
-                * failure_faces ** (dice - hits)
+                * regular_success_outcomes**hits
+                * failure_outcomes ** (dice - hits)
             )
             crit_outcomes = all_hit_outcomes - no_crit_outcomes
 
@@ -150,7 +176,7 @@ def damage_probabilities(
                 damage_counts[total_damage] = (
                     damage_counts.get(total_damage, 0) + crit_outcomes
                 )
-        denominator = 10**dice * (100 if bonus_dice else 1)
+        denominator = total_outcomes**dice * (100 if bonus_dice else 1)
 
     max_damage = max(damage_counts)
     running_outcomes = 0
@@ -174,22 +200,18 @@ def render_page(
     dice_value: str = "",
     error: str = "",
     dice: int | None = None,
-    disarm: bool = False,
     crit_effect: str = "none",
     success_floor: int = 4,
     success_floor_value: str = "4",
+    rerolls: int = 0,
+    rerolls_value: str = "0",
 ) -> str:
-    if disarm:
-        crit_effect = "none"
-
     result = ""
     if error:
         result = f'<p class="error" role="alert">{escape(error)}</p>'
     elif dice is not None:
-        probabilities = (
-            disarm_damage_probabilities(dice, success_floor)
-            if disarm
-            else damage_probabilities(dice, crit_effect, success_floor)
+        probabilities = damage_probabilities(
+            dice, crit_effect, success_floor, rerolls
         )
         rows = "".join(
             f"<tr><th scope=\"row\">{damage} or more</th>"
@@ -201,33 +223,31 @@ def render_page(
             f"<h2 id=\"results-heading\">Results for {dice} "
             f"{'die' if dice == 1 else 'dice'}</h2>"
         )
-        if disarm:
-            crit_rows = ""
+        if rerolls:
             result += (
-                f'<p class="summary">A die must roll {success_floor} or higher '
-                "before it is rerolled; the reroll must also meet the floor.</p>"
+                f'<p class="summary">A miss can be rerolled up to {rerolls} '
+                f"{'time' if rerolls == 1 else 'times'}, stopping on the first "
+                "success.</p>"
             )
-        else:
-            crit_rows = "".join(
-                f"<tr><th scope=\"row\">{crits} or more</th>"
-                f"<td>{format_percentage(probability)}</td></tr>"
-                for crits, probability in crit_probabilities(dice)
+        crit_rows = "".join(
+            f"<tr><th scope=\"row\">{crits} or more</th>"
+            f"<td>{format_percentage(probability)}</td></tr>"
+            for crits, probability in crit_probabilities(
+                dice, rerolls, success_floor
             )
-            result += (
-                ""
-            )
+        )
         result += (
             '<h3>Damage probabilities</h3>'
             '<table><thead><tr><th scope="col">Damage</th>'
             '<th scope="col">Probability</th></tr></thead>'
             f"<tbody>{rows}</tbody></table>"
         )
-        if not disarm:
-            result += (
-                '<table><thead><tr><th scope="col">Critical successes</th>'
-                '<th scope="col">Probability</th></tr></thead>'
-                f"<tbody>{crit_rows}</tbody></table>"
-            )
+        result += (
+            '<h3>Critical success probabilities</h3>'
+            '<table><thead><tr><th scope="col">Critical successes</th>'
+            '<th scope="col">Probability</th></tr></thead>'
+            f"<tbody>{crit_rows}</tbody></table>"
+        )
         result += "</section>"
 
     return f"""<!doctype html>
@@ -244,8 +264,6 @@ def render_page(
     label {{ display: grid; gap: .35rem; }}
     input, button {{ font: inherit; padding: .55rem .7rem; }}
     input {{ width: 9rem; }}
-    input[type="checkbox"] {{ width: auto; }}
-    .checkbox-label {{ display: flex; align-items: center; gap: .5rem; }}
     fieldset {{ border: 1px solid GrayText; padding: .5rem .75rem; }}
     fieldset label {{ display: grid; gap: .35rem; }}
     select {{ font: inherit; padding: .4rem; }}
@@ -271,11 +289,12 @@ def render_page(
                max="10" step="1" required
                value="{escape(success_floor_value, quote=True)}">
       </label>
-      <label class="checkbox-label" for="disarm">
-        <input id="disarm" name="disarm" type="checkbox"{' checked' if disarm else ''}>
-        Disarm (reroll successes once)
+      <label for="rerolls">Rerolls
+        <input id="rerolls" name="rerolls" type="number" min="0"
+               max="{MAX_REROLLS}" step="1" required
+               value="{escape(rerolls_value, quote=True)}">
       </label>
-      <fieldset id="crit-effect-group"{' disabled' if disarm else ''}>
+      <fieldset>
         <legend>Crit effect</legend>
         <label for="crit-effect">
           Effect
@@ -289,17 +308,6 @@ def render_page(
     </form>
     {result}
   </main>
-  <script>
-    const disarmCheckbox = document.getElementById("disarm");
-    const critEffectGroup = document.getElementById("crit-effect-group");
-    const critEffectSelect = document.getElementById("crit-effect");
-    disarmCheckbox.addEventListener("change", () => {{
-      critEffectGroup.disabled = disarmCheckbox.checked;
-      if (disarmCheckbox.checked) {{
-        critEffectSelect.value = "none";
-      }}
-    }});
-  </script>
 </body>
 </html>"""
 
@@ -316,37 +324,41 @@ class DiceProbabilityHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
 
-        disarm = False
         crit_effect = "none"
         dice_value = ""
         success_floor_value = "4"
+        rerolls_value = "0"
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length < 0 or length > 1024:
                 raise ValueError
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body, strict_parsing=True)
-            disarm = "disarm" in fields
             dice_value = fields["dice"][0]
             crit_effect = fields.get("crit_effect", ["none"])[0]
             success_floor_value = fields["success_floor"][0]
+            rerolls_value = fields.get("rerolls", ["0"])[0]
             if crit_effect not in CRIT_EFFECTS:
                 raise ValueError
             dice = int(dice_value)
             success_floor = int(success_floor_value)
+            rerolls = int(rerolls_value)
             if not 1 <= dice <= MAX_DICE:
                 raise ValueError
             if not 1 <= success_floor <= 10:
+                raise ValueError
+            if not 0 <= rerolls <= MAX_REROLLS:
                 raise ValueError
         except (KeyError, UnicodeDecodeError, ValueError):
             self._send_html(
                 render_page(
                     dice_value=dice_value,
                     success_floor_value=success_floor_value,
+                    rerolls_value=rerolls_value,
                     error=(
-                        f"Enter 1 to {MAX_DICE} dice and a success floor from 1 to 10."
+                        f"Enter 1 to {MAX_DICE} dice, a success floor from 1 to 10, "
+                        f"and 0 to {MAX_REROLLS} rerolls."
                     ),
-                    disarm=disarm,
                     crit_effect=crit_effect,
                 ),
                 status=400,
@@ -357,10 +369,11 @@ class DiceProbabilityHandler(BaseHTTPRequestHandler):
             render_page(
                 dice_value=str(dice),
                 dice=dice,
-                disarm=disarm,
                 crit_effect=crit_effect,
                 success_floor=success_floor,
                 success_floor_value=str(success_floor),
+                rerolls=rerolls,
+                rerolls_value=str(rerolls),
             )
         )
 
