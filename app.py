@@ -224,7 +224,6 @@ def render_page(
         )
         if not disarm:
             result += (
-                '<h3>Critical success probabilities</h3>'
                 '<table><thead><tr><th scope="col">Critical successes</th>'
                 '<th scope="col">Probability</th></tr></thead>'
                 f"<tbody>{crit_rows}</tbody></table>"
@@ -236,7 +235,7 @@ def render_page(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>10-sided Dice Probability</title>
+  <title>Gundam Assemble Dice Probability</title>
   <style>
     :root {{ color-scheme: light dark; font-family: system-ui, sans-serif; }}
     body {{ max-width: 42rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }}
