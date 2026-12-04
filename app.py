@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import os
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from math import comb
 from urllib.parse import parse_qs
 
 
-HOST = "127.0.0.1"
-PORT = 8000
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8000"))
 MAX_DICE = 20
 CRIT_EFFECTS = {
     "none": "N/A",
